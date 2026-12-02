@@ -283,13 +283,12 @@ impl GitHub {
             return Ok(None);
         };
 
-        let request = octocrab::models::apps::CreateInstallationAccessToken {
-            permissions: Some(HashMap::from([(
-                "contents".to_string(),
-                "read".to_string(),
-            )])),
-            ..Default::default()
-        };
+        // The struct is `#[non_exhaustive]`, so it can't be built with a struct expression.
+        let mut request = octocrab::models::apps::CreateInstallationAccessToken::default();
+        request.permissions = Some(HashMap::from([(
+            "contents".to_string(),
+            "read".to_string(),
+        )]));
         let token = app
             .apps()
             .create_installation_access_token(id, &request)
