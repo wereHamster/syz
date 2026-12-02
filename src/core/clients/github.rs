@@ -283,7 +283,6 @@ impl GitHub {
             return Ok(None);
         };
 
-        // The struct is `#[non_exhaustive]`, so it can't be built with a struct expression.
         let mut request = octocrab::models::apps::CreateInstallationAccessToken::default();
         request.permissions = Some(HashMap::from([(
             "contents".to_string(),
