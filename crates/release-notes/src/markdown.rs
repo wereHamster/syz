@@ -16,30 +16,64 @@ use std::sync::LazyLock;
 /// `## 2.0.0 (2024-01-01)` match `2.0.0`; `## 12.0.0` does not), then all
 /// lines until the next heading of the same or lower level.
 ///
+/// Setext headings (a text line underlined with `===` for level 1 or `---`
+/// for level 2) count as headings too; setext sub-headings inside the
+/// section are returned in ATX form so [`shift_headings`] can re-level them.
+///
 /// Legacy semantics otherwise preserved, including manual `#`-counting
 /// heading detection (`#`s followed by a space; not inside code fences —
 /// the legacy extractor did not track fences and this preserves that).
 pub fn extract_section(changelog: &str, version: &str) -> Option<String> {
     let base = crate::base_version(version);
+    let lines: Vec<&str> = changelog.lines().collect();
     let mut extracted = String::new();
     let mut found = false;
     let mut target_level = 0;
+    let mut in_code_block = false;
+    let mut i = 0;
 
-    for line in changelog.lines() {
+    while i < lines.len() {
+        let line = lines[i];
         let trimmed = line.trim();
-        let Some((count, text)) = heading_of(trimmed) else {
-            if found {
-                extracted.push_str(line);
-                extracted.push('\n');
+        i += 1;
+
+        if trimmed.starts_with("```") {
+            in_code_block = !in_code_block;
+        }
+
+        let setext = if in_code_block {
+            None
+        } else {
+            lines
+                .get(i)
+                .and_then(|next| setext_heading_of(trimmed, next))
+        };
+        let (count, text) = match (heading_of(trimmed), setext) {
+            (Some(atx), _) => atx,
+            (None, Some(level)) => {
+                i += 1;
+                (level, trimmed)
             }
-            continue;
+            (None, None) => {
+                if found {
+                    extracted.push_str(line);
+                    extracted.push('\n');
+                }
+                continue;
+            }
         };
 
         if found {
             if count <= target_level {
                 break;
             }
-            extracted.push_str(line);
+            if setext.is_some() {
+                extracted.push_str(&"#".repeat(count));
+                extracted.push(' ');
+                extracted.push_str(text);
+            } else {
+                extracted.push_str(line);
+            }
             extracted.push('\n');
         } else if contains_word(text, version) || contains_word(text, base) {
             found = true;
@@ -248,6 +282,33 @@ fn heading_of(trimmed: &str) -> Option<(usize, &str)> {
     }
 }
 
+/// The level of the setext heading formed by `text` (trimmed) and its
+/// following line `underline`: 1 for `===`, 2 for `---`. Lines that open
+/// another block (ATX heading, list item, quote, fence) cannot be setext
+/// heading text.
+fn setext_heading_of(text: &str, underline: &str) -> Option<usize> {
+    let underline = underline.trim();
+    let level = if !underline.is_empty() && underline.chars().all(|c| c == '=') {
+        1
+    } else if !underline.is_empty() && underline.chars().all(|c| c == '-') {
+        2
+    } else {
+        return None;
+    };
+
+    let opens_other_block = text.is_empty()
+        || heading_of(text).is_some()
+        || text.starts_with('>')
+        || text.starts_with("```")
+        || ["- ", "* ", "+ "].iter().any(|m| text.starts_with(m))
+        || text.chars().all(|c| c == '-' || c == '=');
+    if opens_other_block {
+        None
+    } else {
+        Some(level)
+    }
+}
+
 /// Version containment with *numeric* boundaries: the characters
 /// immediately before/after the match must not extend the version number
 /// itself (digit or `.`). `## v2.0.0` and `## 2.0.0 (2024-01-01)` match a
@@ -313,6 +374,29 @@ mod tests {
     fn extract_section_base_version_match() {
         // Requested "2.0.0+build"; changelog heading is "2.0.0".
         assert!(extract_section("## 2.0.0\n\n- x\n", "2.0.0+build").is_some());
+    }
+
+    #[test]
+    fn extract_section_setext_headings() {
+        let changelog = "# CHANGELOG\n\n1.1.1 (2026-12-08)\n==================\nBug fixes:\n\n* fix\n\n\n1.1.0 (2026-12-01)\n==================\n* older\n";
+        let section = extract_section(changelog, "1.1.1").unwrap();
+        assert_eq!(section, "Bug fixes:\n\n* fix");
+        let section = extract_section(changelog, "1.1.0").unwrap();
+        assert_eq!(section, "* older");
+    }
+
+    #[test]
+    fn extract_section_setext_subheadings_become_atx() {
+        let changelog = "1.0.0\n=====\n\nFixed\n-----\n- bug\n\n0.9.0\n=====\n- old\n";
+        let section = extract_section(changelog, "1.0.0").unwrap();
+        assert_eq!(section, "## Fixed\n- bug");
+    }
+
+    #[test]
+    fn extract_section_thematic_break_is_not_heading() {
+        let changelog = "## 1.0.0\n\n- bug\n\n---\n\nmore\n\n## 0.9.0\n";
+        let section = extract_section(changelog, "1.0.0").unwrap();
+        assert_eq!(section, "- bug\n\n---\n\nmore");
     }
 
     #[test]
