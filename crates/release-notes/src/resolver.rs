@@ -276,6 +276,7 @@ impl Resolver {
                 continue;
             };
 
+            let section = markdown::unwrap_soft_breaks(&section);
             let md = self.postprocess(&section, needles);
             state.remember(Strategy::ChangelogFile);
             return Ok(Some(ReleaseNotes {

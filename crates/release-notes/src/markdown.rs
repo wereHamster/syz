@@ -93,6 +93,81 @@ pub fn extract_section(changelog: &str, version: &str) -> Option<String> {
     }
 }
 
+/// Join soft-wrapped paragraph lines with a space.
+///
+/// Changelog files are rendered as documents, where a newline inside a
+/// paragraph is a soft break. PR bodies are rendered as comments, where every
+/// newline is a hard break, so wrapped changelog text must be unwrapped before
+/// embedding. Lines that open a block (heading, list item, quote, fence,
+/// table row, HTML, thematic break), code blocks, and hard breaks (trailing
+/// two spaces or `\`) are left in place.
+pub fn unwrap_soft_breaks(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut in_code_block = false;
+    let mut in_paragraph = false;
+
+    for line in md.lines() {
+        let trimmed = line.trim();
+        let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+        if is_fence {
+            in_code_block = !in_code_block;
+        }
+        let is_text = !is_fence && !in_code_block && !trimmed.is_empty();
+        let indented_code = !in_paragraph && line.starts_with("    ");
+
+        if is_text && in_paragraph && !opens_block(trimmed) {
+            out.pop();
+            out.push(' ');
+            out.push_str(trimmed);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+
+        in_paragraph = is_text
+            && !indented_code
+            && !ends_with_hard_break(line)
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with('|')
+            && !trimmed.starts_with('<')
+            && !is_thematic_break(trimmed);
+    }
+
+    out.truncate(out.trim_end().len());
+    out
+}
+
+fn opens_block(trimmed: &str) -> bool {
+    heading_of(trimmed).is_some()
+        || ["- ", "* ", "+ ", ">", "|", "<"]
+            .iter()
+            .any(|m| trimmed.starts_with(m))
+        || is_ordered_list_item(trimmed)
+        || is_thematic_break(trimmed)
+}
+
+fn is_ordered_list_item(trimmed: &str) -> bool {
+    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+    (1..=9).contains(&digits)
+        && matches!(trimmed[digits..].chars().next(), Some('.' | ')'))
+        && trimmed[digits + 1..]
+            .chars()
+            .next()
+            .is_none_or(|c| c == ' ')
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    let chars: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    chars.len() >= 3
+        && ['-', '*', '_']
+            .iter()
+            .any(|m| chars.chars().all(|c| c == *m))
+}
+
+fn ends_with_hard_break(line: &str) -> bool {
+    line.ends_with("  ") || line.ends_with('\\')
+}
+
 /// Re-level headings so the shallowest starts at `target_level` (shifting up
 /// by prepending `#`, shifting down by stripping leading `#`), code-block
 /// aware (``` toggles).
@@ -408,6 +483,24 @@ mod tests {
     fn extract_section_empty_body_returns_none() {
         // Heading found but nothing under it.
         assert!(extract_section("## 1.0.0\n## 0.9.0\n- x\n", "1.0.0").is_none());
+    }
+
+    #[test]
+    fn unwrap_soft_breaks_lazy_list_continuation() {
+        let md = "Bug fixes:\n\n* [#771](https://x/771):\nMake it re-entrant.\n* [#767](https://x/767):\n  A logger could\n  deadlock.\n\nPerformance:\n\n* [ba4d123](https://x/ba4d123):\nBitpack Span.";
+        assert_eq!(
+            unwrap_soft_breaks(md),
+            "Bug fixes:\n\n* [#771](https://x/771): Make it re-entrant.\n* [#767](https://x/767): A logger could deadlock.\n\nPerformance:\n\n* [ba4d123](https://x/ba4d123): Bitpack Span."
+        );
+    }
+
+    #[test]
+    fn unwrap_soft_breaks_keeps_block_structure() {
+        let md = "## Fixed\nsome text\n1. one\n2) two\n> quote\n---\n| a | b |\n| - | - |\nhard  \nbreak\\\nend\n\n```\ncode\nmore\n```\n\n    indented\n    code";
+        assert_eq!(
+            unwrap_soft_breaks(md),
+            "## Fixed\nsome text\n1. one\n2) two\n> quote\n---\n| a | b |\n| - | - |\nhard  \nbreak\\\nend\n\n```\ncode\nmore\n```\n\n    indented\n    code"
+        );
     }
 
     #[test]
