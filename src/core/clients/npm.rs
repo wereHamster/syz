@@ -152,26 +152,7 @@ impl Npm {
 
         let repo_directory = response.repository.as_ref().and_then(repository_directory);
 
-        let repo_url = response.repository.and_then(|repo| {
-            let raw_url = if let Some(url) = repo.as_str() {
-                Some(url.to_string())
-            } else if let Some(repo_obj) = repo.as_object() {
-                repo_obj
-                    .get("url")
-                    .and_then(|u| u.as_str())
-                    .map(|s| s.to_string())
-            } else {
-                None
-            };
-
-            raw_url.map(|u| {
-                let mut sanitized = u.replace("git+", "").replace(".git", "");
-                if sanitized.starts_with("git://") {
-                    sanitized = sanitized.replace("git://", "https://");
-                }
-                sanitized
-            })
-        });
+        let repo_url = response.repository.as_ref().and_then(repository_url);
 
         Ok(crate::core::engine::PackageInfo {
             repo_url,
@@ -187,18 +168,7 @@ impl Npm {
     ) -> Result<VersionData> {
         let response = self.get_registry_response(package).await?;
 
-        let repo_url = response.repository.and_then(|repo| {
-            let raw_url = if let Some(url) = repo.as_str() {
-                Some(url.to_string())
-            } else if let Some(obj) = repo.as_object() {
-                obj.get("url")
-                    .and_then(|u| u.as_str())
-                    .map(|s| s.to_string())
-            } else {
-                None
-            };
-            raw_url.map(|u| clean_repo_url(&u))
-        });
+        let repo_url = response.repository.as_ref().and_then(repository_url);
 
         let current_version = match current_version {
             Some(v) => v,
@@ -268,8 +238,28 @@ impl Npm {
     }
 }
 
+/// The normalized URL of a package.json `repository`, in its string or object form.
+fn repository_url(repository: &serde_json::Value) -> Option<String> {
+    repository
+        .as_str()
+        .or_else(|| repository.get("url")?.as_str())
+        .map(clean_repo_url)
+}
+
+/// Expands npm's GitHub shorthands, `owner/repo` and `github:owner/repo`.
+fn expand_github_shorthand(url: &str) -> Option<String> {
+    let path = url.strip_prefix("github:").unwrap_or(url);
+    let (owner, repo) = path.split_once('/')?;
+    let is_owner = !owner.is_empty()
+        && owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let is_repo = !repo.is_empty() && !repo.split('#').next()?.contains('/');
+    (is_owner && is_repo).then(|| format!("https://github.com/{owner}/{repo}"))
+}
+
 fn clean_repo_url(url: &str) -> String {
-    let mut clean_url = url.to_string();
+    let mut clean_url = expand_github_shorthand(url).unwrap_or_else(|| url.to_string());
     if clean_url.starts_with("git+") {
         clean_url = clean_url[4..].to_string();
     }
@@ -317,6 +307,54 @@ fn repository_directory(repository: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_url_expands_github_shorthands() {
+        for repository in [
+            serde_json::json!("vercel/next.js"),
+            serde_json::json!("github:vercel/next.js"),
+            serde_json::json!("vercel/next.js#canary"),
+            serde_json::json!({ "url": "vercel/next.js", "directory": "packages/next-mdx" }),
+            serde_json::json!({ "type": "git", "url": "git+https://github.com/vercel/next.js.git" }),
+            serde_json::json!({ "type": "git", "url": "https://github.com/vercel/next.js" }),
+        ] {
+            assert_eq!(
+                repository_url(&repository).as_deref(),
+                Some("https://github.com/vercel/next.js"),
+                "{repository}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_url_leaves_other_hosts_alone() {
+        for url in [
+            "gitlab:owner/repo",
+            "gist:11081aaa281",
+            "gitlab.com/owner/repo",
+            "https://gitlab.com/owner/repo",
+        ] {
+            assert_eq!(
+                repository_url(&serde_json::json!(url)).as_deref(),
+                Some(url)
+            );
+        }
+    }
+
+    #[test]
+    fn next_js_packages_share_a_group() {
+        for url in ["vercel/next.js", "https://github.com/vercel/next.js"] {
+            let package_info = crate::core::engine::PackageInfo {
+                repo_url: repository_url(&serde_json::json!({ "url": url })),
+                repo_directory: None,
+            };
+            assert_eq!(
+                crate::core::engine::groups::get_group(&package_info).as_deref(),
+                Some("Next.js"),
+                "{url}"
+            );
+        }
+    }
 
     #[test]
     fn repository_directory_is_read_from_the_object_form() {
