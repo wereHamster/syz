@@ -2,6 +2,7 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::core::engine::ecosystems::npm::internal::lockfile::project_document;
 use crate::core::engine::{repository::ProjectRepositorySnapshot, DiscoveredDependency, PURL};
 
 #[derive(Deserialize)]
@@ -44,49 +45,48 @@ pub async fn run(repo: &dyn ProjectRepositorySnapshot) -> Result<Vec<DiscoveredD
 
     let mut locked_versions = std::collections::HashMap::new();
     if let Ok(lock_str) = repo.read_file("pnpm-lock.yaml").await {
-        // Since pnpm 11 the lockfile can hold several YAML documents: one for pnpm's own
-        // environment (`packageManagerDependencies`), then the project's lockfile.
-        let documents = noyalib::load_all(&lock_str)
-            .map(|docs| docs.filter_map(Result::ok).collect::<Vec<_>>())
-            .unwrap_or_default();
-        for lock_val in documents {
-            let mut extract_deps = |deps: &noyalib::Value| {
-                if let Some(map) = deps.as_mapping() {
-                    for (k, v) in map {
-                        {
-                            let name = k;
-                            if let Some(ver_str) = v.as_str() {
-                                // pnpm lockfile v6 format: "1.2.3" or "1.2.3(peer...)"
-                                locked_versions.insert(
-                                    name.to_string(),
-                                    ver_str.split('(').next().unwrap().to_string(),
-                                );
-                            } else if let Some(ver) = v.get("version").and_then(|v| v.as_str()) {
-                                locked_versions.insert(
-                                    name.to_string(),
-                                    ver.split('(').next().unwrap().to_string(),
-                                );
+        match project_document(&lock_str) {
+            Err(e) => tracing::warn!("Ignoring locked versions: {:#}", e),
+            Ok(lock_val) => {
+                let mut extract_deps = |deps: &noyalib::Value| {
+                    if let Some(map) = deps.as_mapping() {
+                        for (k, v) in map {
+                            {
+                                let name = k;
+                                if let Some(ver_str) = v.as_str() {
+                                    // pnpm lockfile v6 format: "1.2.3" or "1.2.3(peer...)"
+                                    locked_versions.insert(
+                                        name.to_string(),
+                                        ver_str.split('(').next().unwrap().to_string(),
+                                    );
+                                } else if let Some(ver) = v.get("version").and_then(|v| v.as_str())
+                                {
+                                    locked_versions.insert(
+                                        name.to_string(),
+                                        ver.split('(').next().unwrap().to_string(),
+                                    );
+                                }
                             }
                         }
                     }
-                }
-            };
+                };
 
-            if let Some(importers) = lock_val.get("importers").and_then(|i| i.as_mapping()) {
-                for (_k, importer) in importers {
-                    if let Some(deps) = importer.get("dependencies") {
+                if let Some(importers) = lock_val.get("importers").and_then(|i| i.as_mapping()) {
+                    for (_k, importer) in importers {
+                        if let Some(deps) = importer.get("dependencies") {
+                            extract_deps(deps);
+                        }
+                        if let Some(deps) = importer.get("devDependencies") {
+                            extract_deps(deps);
+                        }
+                    }
+                } else {
+                    if let Some(deps) = lock_val.get("dependencies") {
                         extract_deps(deps);
                     }
-                    if let Some(deps) = importer.get("devDependencies") {
+                    if let Some(deps) = lock_val.get("devDependencies") {
                         extract_deps(deps);
                     }
-                }
-            } else {
-                if let Some(deps) = lock_val.get("dependencies") {
-                    extract_deps(deps);
-                }
-                if let Some(deps) = lock_val.get("devDependencies") {
-                    extract_deps(deps);
                 }
             }
         }

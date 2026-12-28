@@ -269,40 +269,8 @@ impl crate::core::engine::ecosystems::Patcher for NpmPatcher {
             fs::write(temp_dir.join("pnpm-lock.yaml"), l)?;
         }
 
-        let mut project_exact_versions: std::collections::HashMap<
-            String,
-            std::collections::HashMap<String, String>,
-        > = std::collections::HashMap::new();
-        if let Ok(lock_val) = noyalib::from_str::<noyalib::Value>(lockfile.as_ref().unwrap()) {
-            if let Some(importers) = lock_val.get("importers").and_then(|i| i.as_mapping()) {
-                for (k, v) in importers {
-                    {
-                        let project_path = k;
-                        let mut deps = std::collections::HashMap::new();
-                        for dep_type in ["dependencies", "devDependencies", "optionalDependencies"]
-                        {
-                            if let Some(dep_map) = v.get(dep_type).and_then(|d| d.as_mapping()) {
-                                for (pkg_name, pkg_info) in dep_map {
-                                    if let (name, Some(info)) = (pkg_name, pkg_info.as_mapping()) {
-                                        if let Some(version_val) = info.get("version") {
-                                            if let Some(version_str) = version_val.as_str() {
-                                                let clean_version = version_str
-                                                    .split('(')
-                                                    .next()
-                                                    .unwrap_or("")
-                                                    .to_string();
-                                                deps.insert(name.to_string(), clean_version);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        project_exact_versions.insert(project_path.to_string(), deps);
-                    }
-                }
-            }
-        }
+        let project_exact_versions =
+            internal::lockfile::importer_versions(lockfile.as_deref().unwrap_or_default())?;
 
         let is_workspace = workspace.is_some();
 
@@ -394,8 +362,8 @@ impl crate::core::engine::ecosystems::Patcher for NpmPatcher {
 
         tracing::info!("Transitive updates found!");
 
-        let old_versions = extract_versions_from_lock(&lockfile_content);
-        let new_versions = extract_versions_from_lock(&new_lockfile);
+        let old_versions = extract_versions_from_lock(&lockfile_content)?;
+        let new_versions = extract_versions_from_lock(&new_lockfile)?;
 
         let mut added = Vec::new();
         let mut removed = Vec::new();
@@ -572,7 +540,7 @@ impl crate::core::engine::ecosystems::Patcher for NpmPatcher {
             baseline_advisories.len()
         );
 
-        let before_versions = extract_versions_from_lock(lockfile.as_deref().unwrap_or_default());
+        let before_versions = extract_versions_from_lock(lockfile.as_deref().unwrap_or_default())?;
 
         let mut mature_fixes = std::collections::HashMap::new();
         let mut immature_fixes: std::collections::HashMap<
@@ -749,7 +717,7 @@ impl crate::core::engine::ecosystems::Patcher for NpmPatcher {
         let updated_lock = fs::read_to_string(temp_dir.join("pnpm-lock.yaml")).ok();
 
         let after_versions =
-            extract_versions_from_lock(updated_lock.as_deref().unwrap_or_default());
+            extract_versions_from_lock(updated_lock.as_deref().unwrap_or_default())?;
 
         let mut still_vulnerable = std::collections::HashSet::new();
         for id in baseline_advisories.keys() {
@@ -1092,7 +1060,7 @@ impl NpmPatcher {
 
         // Earlier rounds may have excluded versions that dedupe replaced since.
         let lock = fs::read_to_string(temp_dir.join("pnpm-lock.yaml")).unwrap_or_default();
-        let locked = extract_versions_from_lock(&lock);
+        let locked = extract_versions_from_lock(&lock)?;
         for (name, versions) in exclusions.iter_mut() {
             versions.retain(|v| locked.get(name).is_some_and(|l| l.contains(v)));
         }
@@ -1312,7 +1280,7 @@ async fn run_with_release_age_exceptions(
             "Resolving without minimumReleaseAge to find versions that need an exception..."
         );
         let before =
-            extract_versions_from_lock(&fs::read_to_string(&lock_path).unwrap_or_default());
+            extract_versions_from_lock(&fs::read_to_string(&lock_path).unwrap_or_default())?;
         let mut bypass_args = args.to_vec();
         bypass_args.push("--config.minimum-release-age=0".to_string());
         let bypass = run_pnpm(temp_dir, &bypass_args).await?;
@@ -1321,7 +1289,8 @@ async fn run_with_release_age_exceptions(
             return Ok(false);
         }
 
-        let after = extract_versions_from_lock(&fs::read_to_string(&lock_path).unwrap_or_default());
+        let after =
+            extract_versions_from_lock(&fs::read_to_string(&lock_path).unwrap_or_default())?;
         for (name, versions) in &after {
             for version in versions {
                 if before.get(name).is_some_and(|b| b.contains(version)) {
@@ -1488,58 +1457,57 @@ async fn run_pnpm_audit(dir_path: std::path::PathBuf) -> Result<serde_json::Valu
 
 pub(crate) fn extract_versions_from_lock(
     lock_content: &str,
-) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
+) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>> {
+    let lock_val = internal::lockfile::project_document(lock_content)?;
     let mut module_versions = std::collections::HashMap::new();
-    if let Ok(lock_val) = noyalib::from_str::<noyalib::Value>(lock_content) {
-        if let Some(packages) = lock_val.get("packages").and_then(|p| p.as_mapping()) {
-            for (k, _) in packages {
-                {
-                    let path = k;
-                    if let Some(stripped) = path.strip_prefix('/') {
-                        let parts: Vec<&str> = stripped.split('@').collect();
-                        if parts.len() == 2 {
-                            let name = parts[0];
-                            let version = parts[1].split('(').next().unwrap_or("").to_string();
-                            module_versions
-                                .entry(name.to_string())
-                                .or_insert_with(std::collections::HashSet::new)
-                                .insert(version);
-                        } else {
-                            let parts: Vec<&str> = stripped.split('/').collect();
-                            if parts.len() >= 2 {
-                                let version = parts
-                                    .last()
-                                    .unwrap()
-                                    .split('(')
-                                    .next()
-                                    .unwrap_or("")
-                                    .to_string();
-                                let name = parts[0..parts.len() - 1].join("/");
-                                module_versions
-                                    .entry(name)
-                                    .or_insert_with(std::collections::HashSet::new)
-                                    .insert(version);
-                            }
-                        }
-                    } else if let Some(at_idx) = path.rfind('@') {
-                        if at_idx > 0 {
-                            let name = &path[0..at_idx];
-                            let version = path[at_idx + 1..]
+    if let Some(packages) = lock_val.get("packages").and_then(|p| p.as_mapping()) {
+        for (k, _) in packages {
+            {
+                let path = k;
+                if let Some(stripped) = path.strip_prefix('/') {
+                    let parts: Vec<&str> = stripped.split('@').collect();
+                    if parts.len() == 2 {
+                        let name = parts[0];
+                        let version = parts[1].split('(').next().unwrap_or("").to_string();
+                        module_versions
+                            .entry(name.to_string())
+                            .or_insert_with(std::collections::HashSet::new)
+                            .insert(version);
+                    } else {
+                        let parts: Vec<&str> = stripped.split('/').collect();
+                        if parts.len() >= 2 {
+                            let version = parts
+                                .last()
+                                .unwrap()
                                 .split('(')
                                 .next()
                                 .unwrap_or("")
                                 .to_string();
+                            let name = parts[0..parts.len() - 1].join("/");
                             module_versions
-                                .entry(name.to_string())
+                                .entry(name)
                                 .or_insert_with(std::collections::HashSet::new)
                                 .insert(version);
                         }
+                    }
+                } else if let Some(at_idx) = path.rfind('@') {
+                    if at_idx > 0 {
+                        let name = &path[0..at_idx];
+                        let version = path[at_idx + 1..]
+                            .split('(')
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        module_versions
+                            .entry(name.to_string())
+                            .or_insert_with(std::collections::HashSet::new)
+                            .insert(version);
                     }
                 }
             }
         }
     }
-    module_versions
+    Ok(module_versions)
 }
 
 /// A `package.json` with the update targets applied.
@@ -1810,7 +1778,7 @@ mod tests {
             lock.push_str(&format!("\n  pkg{i}@1.0.0: {{}}\n"));
         }
 
-        let versions = extract_versions_from_lock(&lock);
+        let versions = extract_versions_from_lock(&lock).unwrap();
 
         assert_eq!(versions.len(), 300);
         assert!(versions["pkg0"].contains("1.0.0"));
