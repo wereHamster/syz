@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use semver::{Version, VersionReq};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct RegistryResponse {
@@ -83,43 +83,18 @@ impl RegistryResponse {
             .collect()
     }
 
-    /// Falls back to deprecated releases on release lines that have no other fix: maintainers
-    /// often deprecate a whole line, and its last release is still better than a vulnerable one.
     fn resolve_fixes(
         &self,
         vulnerable: &[VersionReq],
         installed: &[Version],
         minimum_release_age: Option<chrono::Duration>,
     ) -> MatureResolution {
-        let (deprecated, supported): (Vec<_>, Vec<_>) = self
+        let releases: Vec<_> = self
             .releases()
-            .filter(|release| release.version.pre.is_empty())
-            .partition(|release| release.deprecated);
-        let resolve = |releases: Vec<PublishedRelease>, installed: &[Version]| {
-            let releases: Vec<_> = releases.into_iter().map(AvailableRelease::from).collect();
-            resolve_mature_versions(vulnerable, installed, &releases, minimum_release_age)
-        };
-
-        let mut resolution = resolve(supported, installed);
-
-        let fixed_lines: HashSet<_> = resolution
-            .resolved
-            .iter()
-            .chain(resolution.blocked.iter().map(|(version, _)| version))
-            .map(release_line)
+            .filter(|release| !release.deprecated && release.version.pre.is_empty())
+            .map(AvailableRelease::from)
             .collect();
-        let unfixed: Vec<Version> = installed
-            .iter()
-            .filter(|version| !fixed_lines.contains(&release_line(version)))
-            .cloned()
-            .collect();
-
-        let fallback = resolve(deprecated, &unfixed);
-        resolution.resolved.extend(fallback.resolved);
-        resolution.resolved.sort();
-        resolution.blocked.extend(fallback.blocked);
-        resolution.blocked.sort();
-        resolution
+        resolve_mature_versions(vulnerable, installed, &releases, minimum_release_age)
     }
 }
 
@@ -127,7 +102,7 @@ use crate::core::{
     engine::VersionData,
     http_agent::HttpAgent,
     version_resolver::{
-        release_line, resolve_mature_versions, resolve_updates, AvailableRelease, MatureResolution,
+        resolve_mature_versions, resolve_updates, AvailableRelease, MatureResolution,
     },
 };
 
@@ -414,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn security_fixes_prefer_versions_that_are_not_deprecated() {
+    fn security_fixes_skip_newer_deprecated_versions() {
         let response = registry_response(
             &[
                 ("1.0.1", serde_json::json!({})),
@@ -429,18 +404,18 @@ mod tests {
     }
 
     #[test]
-    fn security_fixes_fall_back_to_deprecated_versions() {
+    fn security_fixes_never_use_deprecated_versions() {
         let response = registry_response(
             &[
                 (
                     "1.0.1",
-                    serde_json::json!({ "deprecated": "1.x is unsupported" }),
+                    serde_json::json!({ "deprecated": "Broken release" }),
                 ),
                 ("2.0.0", serde_json::json!({})),
             ],
             &["1.0.2"],
         );
-        assert_eq!(fixes(&response, "<1.0.1", "1.0.0"), ["1.0.1"]);
+        assert!(fixes(&response, "<1.0.1", "1.0.0").is_empty());
     }
 
     #[test]
