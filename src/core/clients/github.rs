@@ -351,6 +351,7 @@ impl GitHub {
                     history.push(crate::core::engine::Release {
                         version: rel.tag_name.clone(),
                         publish_time: rel.published_at.unwrap_or_else(chrono::Utc::now),
+                        withdrawn: false,
                     });
                 }
             }

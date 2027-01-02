@@ -81,7 +81,7 @@ pub fn resolve_updates(
 }
 
 /// The release line a version belongs to: `(major, 0)` for `>=1.0.0`, `(0, minor)` for `0.x`.
-fn release_line(version: &Version) -> (u64, u64) {
+pub fn release_line(version: &Version) -> (u64, u64) {
     if version.major == 0 {
         (0, version.minor)
     } else {

@@ -32,6 +32,7 @@ struct CrateData {
 struct CrateVersion {
     num: String,
     created_at: chrono::DateTime<chrono::Utc>,
+    yanked: bool,
 }
 
 impl Crates {
@@ -90,6 +91,7 @@ impl Crates {
                     history.push(crate::core::engine::Release {
                         version: v.num,
                         publish_time: v.created_at,
+                        withdrawn: v.yanked,
                     });
                 }
             }

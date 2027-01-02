@@ -88,6 +88,8 @@ pub struct UpdateTarget {
 pub struct Release {
     pub version: String,
     pub publish_time: chrono::DateTime<chrono::Utc>,
+    /// Deprecated or yanked: still listed by the registry, but never an update target.
+    pub withdrawn: bool,
 }
 
 pub struct TransitiveUpdateSummary {
