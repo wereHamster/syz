@@ -58,6 +58,8 @@ impl PullRequestSectionGenerator for PolicySection {
                             .unwrap_or(false)
                     });
 
+                    history.retain(|r| !r.withdrawn || r.version == target.target_version.version);
+
                     if history.is_empty() {
                         continue;
                     }

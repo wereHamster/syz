@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use semver::Version;
+use semver::{Version, VersionReq};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -11,13 +11,99 @@ pub struct RegistryResponse {
     #[serde(rename = "dist-tags")]
     pub dist_tags: HashMap<String, String>,
     pub time: HashMap<String, String>,
+    #[serde(default)]
+    versions: HashMap<String, VersionManifest>,
     pub repository: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct VersionManifest {
+    /// Usually the deprecation message, but some packages publish a boolean. An empty message
+    /// means the deprecation was lifted.
+    #[serde(default)]
+    deprecated: serde_json::Value,
+}
+
+impl VersionManifest {
+    fn is_deprecated(&self) -> bool {
+        match &self.deprecated {
+            serde_json::Value::String(message) => !message.is_empty(),
+            serde_json::Value::Bool(deprecated) => *deprecated,
+            _ => false,
+        }
+    }
+}
+
+struct PublishedRelease {
+    version: Version,
+    published_at: DateTime<Utc>,
+    deprecated: bool,
+}
+
+impl From<PublishedRelease> for AvailableRelease {
+    fn from(release: PublishedRelease) -> Self {
+        Self {
+            version: release.version,
+            published_at: release.published_at,
+        }
+    }
+}
+
+impl RegistryResponse {
+    /// The releases that can be installed. Unpublished versions keep their entry in `time`, but
+    /// not in `versions`.
+    fn releases(&self) -> impl Iterator<Item = PublishedRelease> + '_ {
+        self.versions.iter().filter_map(|(version, manifest)| {
+            Some(PublishedRelease {
+                version: Version::parse(version).ok()?,
+                published_at: DateTime::parse_from_rfc3339(self.time.get(version)?)
+                    .ok()?
+                    .with_timezone(&Utc),
+                deprecated: manifest.is_deprecated(),
+            })
+        })
+    }
+
+    fn update_candidates(
+        &self,
+        package: &str,
+        current: &Version,
+        latest: &Version,
+    ) -> Vec<AvailableRelease> {
+        self.releases()
+            .filter(|release| !release.deprecated && release.version.pre.is_empty())
+            // Newer versions than `latest` belong to other tags (e.g. beta, next).
+            .filter(|release| release.version <= *latest)
+            .filter(|release| {
+                package != "@types/node"
+                    || release.version.major % 2 == 0
+                    || release.version.major == current.major
+            })
+            .map(AvailableRelease::from)
+            .collect()
+    }
+
+    fn resolve_fixes(
+        &self,
+        vulnerable: &[VersionReq],
+        installed: &[Version],
+        minimum_release_age: Option<chrono::Duration>,
+    ) -> MatureResolution {
+        let releases: Vec<_> = self
+            .releases()
+            .filter(|release| !release.deprecated && release.version.pre.is_empty())
+            .map(AvailableRelease::from)
+            .collect();
+        resolve_mature_versions(vulnerable, installed, &releases, minimum_release_age)
+    }
 }
 
 use crate::core::{
     engine::VersionData,
     http_agent::HttpAgent,
-    version_resolver::{resolve_updates, AvailableRelease},
+    version_resolver::{
+        resolve_mature_versions, resolve_updates, AvailableRelease, MatureResolution,
+    },
 };
 
 #[derive(Clone)]
@@ -50,38 +136,7 @@ impl Npm {
             parsed_reqs.push(req);
         }
 
-        let mut available_releases = Vec::new();
-
-        for (version_str, time_str) in &response.time {
-            // Skip metadata keys in the time object
-            if version_str == "modified" || version_str == "created" || version_str == "unpublished"
-            {
-                continue;
-            }
-
-            let parsed_time = match DateTime::parse_from_rfc3339(time_str) {
-                Ok(t) => t.with_timezone(&Utc),
-                Err(_) => continue, // Skip if time is unparseable
-            };
-
-            if let Ok(ver) = Version::parse(version_str) {
-                if ver.pre.is_empty() {
-                    available_releases.push(crate::core::version_resolver::AvailableRelease {
-                        version: ver,
-                        published_at: parsed_time,
-                    });
-                }
-            }
-        }
-
-        let resolution = crate::core::version_resolver::resolve_mature_versions(
-            &parsed_reqs,
-            installed,
-            &available_releases,
-            minimum_release_age,
-        );
-
-        Ok(resolution)
+        Ok(response.resolve_fixes(&parsed_reqs, installed, minimum_release_age))
     }
 
     /// Publish time of every version of `package`, keyed by version.
@@ -119,25 +174,15 @@ impl Npm {
         let target_ver = semver::Version::parse(target.trim_start_matches(['^', '~', '=', 'v']))
             .context("Failed to parse target version")?;
 
-        let mut releases = Vec::new();
-
-        for (version_str, time_str) in &response.time {
-            // Ignore npm tags like 'created', 'modified'
-            if version_str == "created" || version_str == "modified" {
-                continue;
-            }
-
-            if let Ok(ver) = semver::Version::parse(version_str) {
-                if ver >= current_ver && ver <= target_ver {
-                    if let Ok(publish_time) = chrono::DateTime::parse_from_rfc3339(time_str) {
-                        releases.push(crate::core::engine::Release {
-                            version: version_str.clone(),
-                            publish_time: publish_time.with_timezone(&chrono::Utc),
-                        });
-                    }
-                }
-            }
-        }
+        let mut releases: Vec<_> = response
+            .releases()
+            .filter(|release| release.version >= current_ver && release.version <= target_ver)
+            .map(|release| crate::core::engine::Release {
+                version: release.version.to_string(),
+                publish_time: release.published_at,
+                withdrawn: release.deprecated,
+            })
+            .collect();
 
         releases.sort_by_key(|r| std::cmp::Reverse(r.publish_time));
 
@@ -195,36 +240,8 @@ impl Npm {
         let current_ver =
             Version::parse(current_version).context("Failed to parse current version")?;
 
-        let mut available_releases = Vec::new();
-
-        for (version_str, time_str) in &response.time {
-            // Skip metadata keys in the time object
-            if version_str == "modified" || version_str == "created" || version_str == "unpublished"
-            {
-                continue;
-            }
-
-            let parsed_time = match DateTime::parse_from_rfc3339(time_str) {
-                Ok(t) => t.with_timezone(&Utc),
-                Err(_) => continue, // Skip if time is unparseable
-            };
-
-            if let Ok(ver) = Version::parse(version_str) {
-                if package == "@types/node" && ver.major % 2 != 0 && ver.major != current_ver.major
-                {
-                    continue;
-                }
-
-                // Ensure we only look at versions that are <= the latest absolute version
-                // to prevent picking up newer versions from other tags (e.g. beta, next)
-                if ver <= latest_absolute_ver && ver.pre.is_empty() {
-                    available_releases.push(AvailableRelease {
-                        version: ver,
-                        published_at: parsed_time,
-                    });
-                }
-            }
-        }
+        let available_releases =
+            response.update_candidates(package, &current_ver, &latest_absolute_ver);
 
         let resolution = resolve_updates(&current_ver, &available_releases, minimum_release_age);
 
@@ -307,6 +324,99 @@ fn repository_directory(repository: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn registry_response(
+        versions: &[(&str, serde_json::Value)],
+        unpublished: &[&str],
+    ) -> RegistryResponse {
+        let published_at = "2026-01-01T00:00:00.000Z";
+        let time: HashMap<_, _> = versions
+            .iter()
+            .map(|(version, _)| *version)
+            .chain(unpublished.iter().copied())
+            .chain(["created", "modified"])
+            .map(|key| (key, published_at))
+            .collect();
+        let versions: HashMap<_, _> = versions.iter().cloned().collect();
+        serde_json::from_value(serde_json::json!({
+            "name": "foo",
+            "dist-tags": {},
+            "time": time,
+            "versions": versions,
+        }))
+        .unwrap()
+    }
+
+    fn candidates(response: &RegistryResponse) -> Vec<String> {
+        let mut versions: Vec<_> = response
+            .update_candidates("foo", &Version::new(1, 0, 0), &Version::new(9, 0, 0))
+            .into_iter()
+            .map(|release| release.version)
+            .collect();
+        versions.sort();
+        versions.iter().map(Version::to_string).collect()
+    }
+
+    fn fixes(response: &RegistryResponse, vulnerable: &str, installed: &str) -> Vec<String> {
+        response
+            .resolve_fixes(
+                &[VersionReq::parse(vulnerable).unwrap()],
+                &[Version::parse(installed).unwrap()],
+                None,
+            )
+            .resolved
+            .iter()
+            .map(Version::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn deprecated_and_unpublished_versions_are_not_update_candidates() {
+        let response = registry_response(
+            &[
+                ("1.0.1", serde_json::json!({})),
+                (
+                    "1.0.2",
+                    serde_json::json!({ "deprecated": "Broken tarball" }),
+                ),
+                ("1.0.3", serde_json::json!({ "deprecated": true })),
+                ("1.0.4", serde_json::json!({ "deprecated": "" })),
+                ("1.0.5", serde_json::json!({ "deprecated": false })),
+            ],
+            &["1.0.6"],
+        );
+        assert_eq!(candidates(&response), ["1.0.1", "1.0.4", "1.0.5"]);
+    }
+
+    #[test]
+    fn security_fixes_skip_newer_deprecated_versions() {
+        let response = registry_response(
+            &[
+                ("1.0.1", serde_json::json!({})),
+                (
+                    "1.0.2",
+                    serde_json::json!({ "deprecated": "Broken tarball" }),
+                ),
+            ],
+            &["1.0.3"],
+        );
+        assert_eq!(fixes(&response, "<1.0.1", "1.0.0"), ["1.0.1"]);
+    }
+
+    #[test]
+    fn security_fixes_never_use_deprecated_versions() {
+        let response = registry_response(
+            &[
+                (
+                    "1.0.1",
+                    serde_json::json!({ "deprecated": "Broken release" }),
+                ),
+                ("2.0.0", serde_json::json!({})),
+            ],
+            &["1.0.2"],
+        );
+        assert!(fixes(&response, "<1.0.1", "1.0.0").is_empty());
+    }
 
     #[test]
     fn repository_url_expands_github_shorthands() {
